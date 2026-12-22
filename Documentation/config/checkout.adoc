@@ -42,3 +42,31 @@ well the parallel version performs.
 	the parallelization gains. This setting allows you to define the minimum
 	number of files for which parallel checkout should be attempted. The
 	default is 100.
+
+`checkout.reflink`::
+	When a file is checked out and another worktree of the repository
+	has the same blob, at the same path or another one, clone that
+	worktree's copy instead of writing the file, so the two share
+	storage until either is modified. This needs a filesystem that
+	supports block cloning (btrfs, XFS, bcachefs or ZFS on Linux, APFS
+	on macOS); elsewhere the file is written as usual. The default is
+	true.
++
+A copy is only cloned when the other worktree's index says it is clean,
+when the file needs no conversion on checkout (no smudge filter, no
+end-of-line or encoding conversion, no `ident`), and when the copy is
+the size of the blob. A worktree whose `.gitattributes` files differ
+from the ones being checked out is not used. A file written in the
+same second as that worktree's index is "racily clean" and is not
+trusted; a freshly cloned repository or newly added worktree is
+therefore not used until its index has been written again, for example
+by `git status`. Run `git status` in a new worktree before creating
+further worktrees from it.
++
+Worktrees on different filesystems do not share storage. On ZFS, each
+dataset counts as a separate filesystem.
+
+`checkout.reflinkMinSize`::
+	Files smaller than this many bytes are written instead of cloned.
+	Cloning a file smaller than a filesystem block saves little or
+	nothing. The default is 4096.

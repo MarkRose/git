@@ -15,6 +15,14 @@
 #include "fsmonitor.h"
 #include "entry.h"
 #include "parallel-checkout.h"
+#include "config.h"
+#include "copy.h"
+#include "oidmap.h"
+#include "read-cache-ll.h"
+#include "repository.h"
+#include "statinfo.h"
+#include "trace2.h"
+#include "worktree.h"
 
 static void create_directories(const char *path, int path_len,
 			       const struct checkout *state)
@@ -423,6 +431,323 @@ delayed:
 }
 
 /*
+ * Copy-on-write checkout: a regular file whose working tree form is the
+ * blob itself can be cloned from another worktree that has the same blob,
+ * at the same path or another one, as long as that worktree's index says
+ * its copy is clean. The clone shares data blocks with the other
+ * worktree's file. Any failure falls back to writing the blob.
+ *
+ * A worktree is only used as a source when its .gitattributes files are
+ * the same blobs as ours and clean, so that its files were written with
+ * the same conversions. The source file must also be the size of the
+ * blob, which catches a changed core.autocrlf and the like.
+ */
+
+struct reflink_donor {
+	char *root;
+	struct index_state istate;
+	int unusable;
+};
+
+/* The first donor entry seen for a blob, for files that moved. */
+struct reflink_blob {
+	struct oidmap_entry entry;
+	size_t donor;
+	unsigned int pos;
+};
+
+static struct {
+	int initialized;
+	int enabled;
+	unsigned long min_size;
+	struct reflink_donor *donor;
+	size_t nr, alloc;
+	int blobs_loaded;
+	struct oidmap blobs;
+} reflink;
+
+static int is_attributes_file(const struct cache_entry *ce)
+{
+	const char *slash = strrchr(ce->name, '/');
+
+	return !strcmp(slash ? slash + 1 : ce->name, ".gitattributes");
+}
+
+/*
+ * Whether the donor's .gitattributes files are the same blobs as ours
+ * and unmodified in its working tree. Both indexes are sorted by path.
+ */
+static int reflink_same_attributes(struct index_state *ours,
+				   struct reflink_donor *d)
+{
+	unsigned int i = 0, j = 0;
+	struct strbuf path = STRBUF_INIT;
+	int ret = 0;
+
+	for (;;) {
+		const struct cache_entry *a = NULL, *b = NULL;
+		struct stat st;
+
+		while (i < ours->cache_nr && !is_attributes_file(ours->cache[i]))
+			i++;
+		while (j < d->istate.cache_nr && !is_attributes_file(d->istate.cache[j]))
+			j++;
+		if (i < ours->cache_nr)
+			a = ours->cache[i++];
+		if (j < d->istate.cache_nr)
+			b = d->istate.cache[j++];
+		if (!a && !b) {
+			ret = 1;
+			break;
+		}
+		if (!a || !b || strcmp(a->name, b->name) || !oideq(&a->oid, &b->oid))
+			break;
+		strbuf_reset(&path);
+		strbuf_addf(&path, "%s/%s", d->root, b->name);
+		if (lstat(path.buf, &st) ||
+		    ie_match_stat(&d->istate, b, &st,
+				  CE_MATCH_RACY_IS_DIRTY | CE_MATCH_IGNORE_VALID |
+				  CE_MATCH_IGNORE_FSMONITOR))
+			break;
+	}
+	strbuf_release(&path);
+	return ret;
+}
+
+static void reflink_init(struct index_state *istate)
+{
+	struct repository *r = istate && istate->repo ? istate->repo : the_repository;
+	struct worktree **worktrees, **p;
+	int enabled = 1;
+
+	reflink.initialized = 1;
+	if (!repo_config_get_bool(r, "checkout.reflink", &enabled) && !enabled)
+		return;
+	if (repo_config_get_ulong(r, "checkout.reflinkminsize", &reflink.min_size))
+		reflink.min_size = 4096;
+
+	worktrees = get_worktrees_without_reading_head(r);
+	for (p = worktrees; *p; p++) {
+		struct worktree *wt = *p;
+		struct reflink_donor *d;
+		char *gitdir, *index;
+
+		if (wt->is_current || wt->is_bare)
+			continue;
+		ALLOC_GROW(reflink.donor, reflink.nr + 1, reflink.alloc);
+		d = &reflink.donor[reflink.nr];
+		memset(d, 0, sizeof(*d));
+		index_state_init(&d->istate, r);
+		gitdir = get_worktree_git_dir(wt);
+		index = xstrfmt("%s/index", gitdir);
+		d->root = xstrdup(wt->path);
+		if (read_index_from(&d->istate, index, gitdir) > 0 &&
+		    (!istate || reflink_same_attributes(istate, d))) {
+			reflink.nr++;
+		} else {
+			release_index(&d->istate);
+			FREE_AND_NULL(d->root);
+		}
+		free(index);
+		free(gitdir);
+	}
+	free_worktrees(worktrees);
+	reflink.enabled = reflink.nr > 0;
+}
+
+/* Index every donor's blobs, the first time a file is not at its old path. */
+static void reflink_load_blobs(void)
+{
+	size_t i;
+
+	reflink.blobs_loaded = 1;
+	oidmap_init(&reflink.blobs, 0);
+	for (i = 0; i < reflink.nr; i++) {
+		struct index_state *istate = &reflink.donor[i].istate;
+		unsigned int pos;
+
+		for (pos = 0; pos < istate->cache_nr; pos++) {
+			const struct cache_entry *dce = istate->cache[pos];
+			struct reflink_blob *b;
+
+			if (!S_ISREG(dce->ce_mode) || ce_skip_worktree(dce) ||
+			    ce_intent_to_add(dce) ||
+			    oidmap_get(&reflink.blobs, &dce->oid))
+				continue;
+			CALLOC_ARRAY(b, 1);
+			oidcpy(&b->entry.oid, &dce->oid);
+			b->donor = i;
+			b->pos = pos;
+			oidmap_put(&reflink.blobs, b);
+		}
+	}
+}
+
+/* The filesystem cannot clone at all: stop trying. */
+static int reflink_not_supported(int err)
+{
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+	/* macOS clonefile() on a volume that cannot clone */
+	if (err == ENOTSUP)
+		return 1;
+#endif
+	return err == ENOSYS || err == EOPNOTSUPP || err == ENOTTY;
+}
+
+/*
+ * This donor cannot be cloned into this target: another filesystem
+ * (EXDEV), or files whose flags do not allow sharing, such as btrfs
+ * nodatacow against datacow (EINVAL). Other donors may still work.
+ */
+static int reflink_donor_unusable(int err)
+{
+	return err == EXDEV || err == EINVAL;
+}
+
+/* Whether the working tree form of "oid" at "path" is the blob itself. */
+static int reflink_is_identity(struct conv_attrs *ca, const struct object_id *oid)
+{
+	struct stream_filter *filter = get_stream_filter_ca(ca, oid);
+	int identity;
+
+	if (!filter)
+		return 0;
+	identity = is_null_stream_filter(filter);
+	free_stream_filter(filter);
+	return identity;
+}
+
+/*
+ * Clone donor entry "dce" of donor "d" to "path". Returns 0 on success,
+ * 1 if the blob is too small to clone from any donor, -1 to try another.
+ */
+static int reflink_from(struct reflink_donor *d, const struct cache_entry *dce,
+			struct cache_entry *ce, const char *path,
+			const struct checkout *state, size_t *blob_size)
+{
+	struct strbuf src = STRBUF_INIT;
+	struct stat st, after;
+	int ret = -1;
+
+	if (d->unusable || dce->ce_mode != ce->ce_mode ||
+	    !oideq(&dce->oid, &ce->oid) ||
+	    ce_skip_worktree(dce) || ce_intent_to_add(dce))
+		return -1;
+
+	strbuf_addf(&src, "%s/%s", d->root, dce->name);
+	if (lstat(src.buf, &st) || !S_ISREG(st.st_mode))
+		goto out;
+	/*
+	 * Cloning a file smaller than a block saves little or nothing and
+	 * costs a system call. The index keeps only the low 32 bits of the
+	 * size, so use st_size.
+	 */
+	if (st.st_size < (off_t)reflink.min_size) {
+		ret = 1;
+		goto out;
+	}
+	if (*blob_size == SIZE_MAX &&
+	    odb_read_object_info(d->istate.repo->objects, &ce->oid, blob_size) != OBJ_BLOB)
+		goto out;
+	if (st.st_size != (off_t)*blob_size)
+		goto out;
+	/* Trust the donor only as far as "git status" would. */
+	if (ie_match_stat(&d->istate, dce, &st,
+			  CE_MATCH_RACY_IS_DIRTY | CE_MATCH_IGNORE_VALID |
+			  CE_MATCH_IGNORE_FSMONITOR))
+		goto out;
+
+	if (reflink_file(d->istate.repo, path, src.buf, ce->ce_mode)) {
+		if (reflink_not_supported(errno))
+			reflink.enabled = 0;
+		else if (reflink_donor_unusable(errno))
+			d->unusable = 1;
+		goto out;
+	}
+	/* The donor must not have changed while we cloned it. */
+	if (lstat(src.buf, &after) || match_stat_data(&dce->ce_stat_data, &after)) {
+		unlink(path);
+		goto out;
+	}
+
+	if (state->refresh_cache) {
+		if (lstat(path, &st) < 0) {
+			/* Remove the clone so the caller can write the file. */
+			unlink(path);
+			goto out;
+		}
+		update_ce_after_write(state, ce, &st);
+	}
+	ret = 0;
+out:
+	strbuf_release(&src);
+	return ret;
+}
+
+/* Returns 0 if "path" was created as a clone, -1 to write it instead. */
+static int checkout_entry_reflink(struct cache_entry *ce, const char *path,
+				  struct conv_attrs *ca,
+				  const struct checkout *state,
+				  int *nr_checkouts)
+{
+	size_t blob_size = SIZE_MAX;
+	struct reflink_blob *b;
+	size_t i;
+	int ret;
+
+	if (!S_ISREG(ce->ce_mode) || (reflink.initialized && !reflink.enabled))
+		return -1;
+	if (!reflink_is_identity(ca, &ce->oid))
+		return -1;
+
+	if (!reflink.initialized) {
+		reflink_init(state->istate);
+		if (!reflink.enabled)
+			return -1;
+	}
+
+	/* The same blob at the same path. */
+	for (i = 0; i < reflink.nr && reflink.enabled; i++) {
+		struct reflink_donor *d = &reflink.donor[i];
+		int pos = index_name_pos(&d->istate, ce->name, ce_namelen(ce));
+
+		if (pos < 0)
+			continue;
+		ret = reflink_from(d, d->istate.cache[pos], ce, path, state, &blob_size);
+		if (ret > 0)
+			return -1;
+		if (!ret)
+			goto done;
+	}
+
+	/* The same blob at another path, converted the same way. */
+	if (!reflink.enabled)
+		return -1;
+	if (!reflink.blobs_loaded)
+		reflink_load_blobs();
+	b = oidmap_get(&reflink.blobs, &ce->oid);
+	if (b) {
+		struct reflink_donor *d = &reflink.donor[b->donor];
+		const struct cache_entry *dce = d->istate.cache[b->pos];
+		struct conv_attrs dca;
+
+		if (strcmp(dce->name, ce->name)) {
+			convert_attrs(state->istate, &dca, dce->name);
+			if (reflink_is_identity(&dca, &dce->oid) &&
+			    !reflink_from(d, dce, ce, path, state, &blob_size))
+				goto done;
+		}
+	}
+	return -1;
+
+done:
+	trace2_counter_add(TRACE2_COUNTER_ID_CHECKOUT_REFLINK, 1);
+	if (nr_checkouts)
+		(*nr_checkouts)++;
+	return 0;
+}
+
+/*
  * This is like 'lstat()', except it refuses to follow symlinks
  * in the path, after skipping "skiplen".
  */
@@ -585,6 +910,9 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
 		convert_attrs(state->istate, &ca_buf, ce->name);
 		ca = &ca_buf;
 	}
+
+	if (!checkout_entry_reflink(ce, path.buf, ca, state, nr_checkouts))
+		return 0;
 
 	if (!enqueue_checkout(ce, ca, nr_checkouts))
 		return 0;
