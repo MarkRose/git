@@ -1,0 +1,56 @@
+name: reflink filesystems
+
+# Fork-only: run the checkout-reflink tests on filesystems that can
+# clone. GitHub's Linux runners use ext4, where the clone checks in
+# t2083 are skipped.
+
+on:
+  push:
+    branches: [checkout-reflink-ci]
+
+jobs:
+  reflink:
+    name: reflink (${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [btrfs, xfs]
+    env:
+      MNT: /mnt/reflink
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y btrfs-progs xfsprogs gettext \
+            libcurl4-openssl-dev libexpat1-dev libssl-dev zlib1g-dev
+      - name: build
+        run: make -j"$(nproc)" NO_RUST=1
+      - name: make a ${{ matrix.fs }} filesystem
+        run: |
+          truncate -s 6G "$RUNNER_TEMP/fs.img"
+          sudo mkfs.${{ matrix.fs }} -q -f "$RUNNER_TEMP/fs.img"
+          sudo mkdir -p "$MNT"
+          sudo mount -o loop "$RUNNER_TEMP/fs.img" "$MNT"
+          sudo chown "$(id -u):$(id -g)" "$MNT"
+          findmnt "$MNT"
+      - name: t2083, clone checks must run
+        run: |
+          cd t
+          ./t2083-checkout-reflink.sh --root="$MNT/t2083" -v | tee t2083.out
+          if grep -q "# skip" t2083.out
+          then
+            echo "::error::REFLINK prerequisite failed on ${{ matrix.fs }}"
+            exit 1
+          fi
+      - name: related suites with cloning from the first file
+        env:
+          GIT_TEST_REFLINK_THRESHOLD: 0
+          TEST_SHELL_PATH: /bin/sh
+          TEST_OPTIONS: --root=/mnt/reflink/suites
+        run: |
+          cd t
+          prove -j"$(nproc)" --exec ./run-test.sh \
+            t20*.sh t24*.sh t1090*.sh t1091*.sh t1092*.sh \
+            t0021*.sh t0027*.sh t0028*.sh t7012*.sh
