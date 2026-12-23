@@ -441,7 +441,11 @@ delayed:
  * the same blobs as ours and clean, so that its files were written with
  * the same conversions. The source file must also be the size of the
  * blob, which catches a changed core.autocrlf and the like.
+ *
+ * Reading the other worktrees' indexes costs more than writing a few
+ * files, so cloning starts only after REFLINK_THRESHOLD eligible files.
  */
+#define REFLINK_THRESHOLD 100
 
 struct reflink_donor {
 	char *root;
@@ -459,6 +463,8 @@ struct reflink_blob {
 static struct {
 	int initialized;
 	int enabled;
+	unsigned long pending; /* eligible files seen before the donors are loaded */
+	unsigned long threshold;
 	unsigned long min_size;
 	struct reflink_donor *donor;
 	size_t nr, alloc;
@@ -701,6 +707,11 @@ static int checkout_entry_reflink(struct cache_entry *ce, const char *path,
 		return -1;
 
 	if (!reflink.initialized) {
+		if (!reflink.pending)
+			reflink.threshold = git_env_ulong("GIT_TEST_REFLINK_THRESHOLD",
+							  REFLINK_THRESHOLD);
+		if (++reflink.pending < reflink.threshold)
+			return -1;
 		reflink_init(state->istate);
 		if (!reflink.enabled)
 			return -1;

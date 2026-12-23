@@ -8,6 +8,9 @@ checkout must match one done without cloning.'
 
 . ./test-lib.sh
 
+GIT_TEST_REFLINK_THRESHOLD=0
+export GIT_TEST_REFLINK_THRESHOLD
+
 # GNU cp has --reflink=always; on macOS, cp -c is clonefile(2). Older
 # GNU cp takes -c as --preserve=context, so try it only on macOS.
 test_lazy_prereq REFLINK '
